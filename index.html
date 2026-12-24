@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Recipe Tree</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f4f6f4; --paper: #fff; --ink: #1b211d; --muted: #5a655d;
+  --line: #8b968e; --leaf: #e9f0ea; --accent: #1f6b43; --bad: #a92a1c; --bad-bg: #fbeae7;
+  --serif: Georgia, "Times New Roman", serif;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #131714; --paper: #1b211d; --ink: #e8ede9; --muted: #a2ada5;
+    --line: #647068; --leaf: #26302a; --accent: #7fcb9f; --bad: #ff9d8f; --bad-bg: #3a201c;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.45 var(--sans); }
+main {
+  max-width: 1100px; margin: 0 auto;
+  padding: 16px max(16px, env(safe-area-inset-right)) 40px max(16px, env(safe-area-inset-left));
+}
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.bar select { flex: 1 1 12rem; max-width: 22rem; min-width: 0; }
+select, button {
+  font: inherit; color: inherit; background: var(--paper);
+  border: 1px solid var(--line); border-radius: 6px; min-height: 44px; padding: 0 14px;
+}
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1 { font: 700 1.6rem/1.2 var(--serif); margin: 20px 0 10px; text-wrap: balance; overflow-wrap: anywhere; }
+h2 { font-size: 1rem; margin: 24px 0 6px; }
+
+/* Recipe table: shared by the on-screen and print copies */
+.recipe { border-collapse: collapse; table-layout: fixed; font-family: var(--serif); line-height: 1.3; }
+.recipe td { border: 1px solid var(--line); padding: .45em .6em; vertical-align: middle; text-align: left; overflow-wrap: break-word; }
+.recipe .qty { font-weight: 700; }
+
+/* Pinch-zoom is the browser's own; the viewport tag must not disable it. */
+#scroller { overflow-x: auto; touch-action: pan-x pan-y pinch-zoom; }
+#scroller .recipe { --first: 11.5em; --col: 7.6em; width: calc(var(--first) + var(--actions) * var(--col)); background: var(--paper); }
+#scroller col { width: var(--col); }
+#scroller col:first-child { width: var(--first); }
+@media (max-width: 950px) { #scroller .recipe { --first: 10.5em; --col: 6.6em; font-size: .875rem; } }
+#scroller .leaf { background: var(--leaf); }
+#output.stale { opacity: .45; }
+
+#hint { display: none; color: var(--muted); font-size: .9rem; margin: 0 0 10px; }
+@media (orientation: portrait) and (max-width: 700px) { #hint.deep { display: block; } }
+
+#notes { margin: 0; padding-left: 1.2em; max-width: 65ch; }
+#errors {
+  margin: 0 0 8px; padding: 10px 12px 10px 30px; border-radius: 6px;
+  color: var(--bad); background: var(--bad-bg); overflow-wrap: anywhere;
+}
+textarea {
+  display: block; width: 100%; height: 55vh; min-height: 260px; resize: vertical; padding: 12px;
+  color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: 6px;
+  font: 16px/1.45 ui-monospace, Menlo, Consolas, monospace; /* 16px stops iOS zooming on focus */
+  white-space: pre; overflow: auto; tab-size: 2;
+}
+textarea[aria-invalid="true"] { border-color: var(--bad); }
+[hidden] { display: none !important; }
+
+/* The print copy is laid out off-screen at paper width so its font can be fitted to
+   one page. 7.2in x 9.9in fits inside both Letter and A4 with 0.5in margins. */
+#paper { position: absolute; left: -9999px; top: 0; width: 7.2in; visibility: hidden; font-size: 11pt; }
+#paper .recipe { width: 100%; color: #000; }
+#paper .recipe td { border: .5pt solid #000; padding: .35em .45em; overflow-wrap: normal; }
+#paper.tight .recipe td { overflow-wrap: anywhere; }
+#paper .recipe tr { break-inside: avoid; }
+#paper col:first-child { width: 26%; }
+#paper caption { font-size: 1.5em; font-weight: 700; text-align: left; padding-bottom: .5em; }
+
+@page { size: portrait; margin: .5in; }
+@media print {
+  body { background: #fff; }
+  main { display: none; }
+  #paper { position: static; visibility: visible; }
+}
+</style>
+</head>
+<body>
+<main>
+  <div class="bar">
+    <select id="examples" aria-label="Load an example"></select>
+    <button id="print" type="button">Print</button>
+  </div>
+
+  <section id="output">
+    <h1 id="title"></h1>
+    <p id="hint">This one is wide. Turn your phone sideways to see more of it.</p>
+    <div id="scroller" tabindex="0" role="region" aria-labelledby="title"></div>
+    <div id="notes-block"><h2>Notes</h2><ul id="notes"></ul></div>
+  </section>
+
+  <h2><label for="json">Recipe JSON</label></h2>
+  <ul id="errors" role="alert" hidden></ul>
+  <textarea id="json" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off"></textarea>
+</main>
+<div id="paper" aria-hidden="true"></div>
+
+<script>
+"use strict";
+
+const EXAMPLES = [
+  {
+    title: "Grilled Cheese",
+    root: { action: "cook in skillet, med-low, 3–4 min/side", children: [
+      { action: "assemble sandwich", children: [
+        { action: "butter outsides", children: [
+          { ingredient: "bread", qty: "2 slices" },
+          { ingredient: "butter, softened", qty: "1 tbsp" }
+        ]},
+        { ingredient: "cheddar, sliced", qty: "2 oz" }
+      ]}
+    ]}
+  },
+  {
+    title: "Vinaigrette",
+    root: { action: "taste, adjust salt", children: [
+      { action: "drizzle in slowly, whisking until emulsified", children: [
+        { action: "whisk", children: [
+          { action: "let stand 10 min", children: [
+            { ingredient: "shallot, minced", qty: "1 tbsp" },
+            { ingredient: "red wine vinegar", qty: "2 tbsp" },
+            { ingredient: "kosher salt", qty: "¼ tsp" }
+          ]},
+          { ingredient: "Dijon mustard", qty: "1 tsp" },
+          { ingredient: "black pepper", qty: "⅛ tsp" }
+        ]},
+        { ingredient: "olive oil", qty: "6 tbsp" }
+      ]}
+    ]},
+    notes: ["Keeps 1 week refrigerated. Shake to re-emulsify."]
+  },
+  {
+    title: "Baked Mac and Cheese",
+    root: { action: "bake at 375°F until bubbling, 25 min", children: [
+      { action: "top with crumbs", children: [
+        { action: "fold together, pour into 2 qt baking dish", children: [
+          { action: "boil 2 min less than package time, drain", children: [
+            { ingredient: "elbow macaroni", qty: "8 oz" },
+            { ingredient: "kosher salt, for pasta water", qty: "1 tbsp" }
+          ]},
+          { action: "off heat, stir in until melted", children: [
+            { action: "whisk in gradually, simmer until thick, 5 min", children: [
+              { action: "whisk over medium heat, 2 min", children: [
+                { action: "melt", children: [
+                  { ingredient: "butter", qty: "3 tbsp" }
+                ]},
+                { ingredient: "all-purpose flour", qty: "3 tbsp" }
+              ]},
+              { ingredient: "whole milk, warmed", qty: "2½ cups" }
+            ]},
+            { ingredient: "sharp cheddar, grated", qty: "8 oz" },
+            { ingredient: "Gruyère, grated", qty: "4 oz" },
+            { ingredient: "Dijon mustard", qty: "1 tsp" },
+            { ingredient: "kosher salt", qty: "½ tsp" }
+          ]}
+        ]},
+        { action: "toss", children: [
+          { ingredient: "panko", qty: "¾ cup" },
+          { ingredient: "butter, melted", qty: "1 tbsp" }
+        ]}
+      ]}
+    ]},
+    notes: ["Let stand 10 min before serving."]
+  }
+];
+
+/* ---------- Validation ---------- */
+
+const isObject = v => v !== null && typeof v === "object" && !Array.isArray(v);
+const isText = v => typeof v === "string" && v.trim() !== "";
+
+function validate(recipe) {
+  if (!isObject(recipe)) return ["The recipe must be a JSON object with a title and a root."];
+  const errors = [];
+  const checkKeys = (obj, allowed, where) => {
+    for (const key of Object.keys(obj)) {
+      if (!allowed.includes(key)) errors.push(`${where}: unknown field "${key}". Allowed here: ${allowed.join(", ")}.`);
+    }
+  };
+
+  checkKeys(recipe, ["title", "root", "notes"], "recipe");
+  if (!isText(recipe.title)) errors.push('recipe: "title" must be non-empty text.');
+  if (recipe.notes !== undefined && !(Array.isArray(recipe.notes) && recipe.notes.every(n => typeof n === "string"))) {
+    errors.push('recipe: "notes" must be a list of text.');
+  }
+
+  const visit = (node, where) => {
+    if (!isObject(node)) { errors.push(`${where}: must be an object with an "action" or an "ingredient".`); return; }
+    const isAction = "action" in node, isLeaf = "ingredient" in node;
+    if (isAction && isLeaf) { errors.push(`${where}: has both "action" and "ingredient". Use one.`); return; }
+    if (!isAction && !isLeaf) { errors.push(`${where}: needs an "action" or an "ingredient".`); return; }
+
+    if (isLeaf) {
+      const here = isText(node.ingredient) ? `${where} (${node.ingredient})` : where;
+      checkKeys(node, ["ingredient", "qty"], here);
+      if (!isText(node.ingredient)) errors.push(`${here}: "ingredient" must be non-empty text.`);
+      if (node.qty !== undefined && typeof node.qty !== "string") errors.push(`${here}: "qty" must be text, such as "2 oz".`);
+      return;
+    }
+    const here = isText(node.action) ? `${where} (${node.action})` : where;
+    checkKeys(node, ["action", "children"], here);
+    if (!isText(node.action)) errors.push(`${here}: "action" must be non-empty text.`);
+    if (!Array.isArray(node.children) || node.children.length === 0) {
+      errors.push(`${here}: "children" must be a list with at least one item.`);
+    } else {
+      node.children.forEach((child, i) => visit(child, `${where}.children[${i}]`));
+    }
+  };
+
+  if (!("root" in recipe)) errors.push('recipe: "root" is missing.');
+  else {
+    visit(recipe.root, "root");
+    if (isObject(recipe.root) && "ingredient" in recipe.root) errors.push("root: must be an action, since it is the finished dish.");
+  }
+  return errors;
+}
+
+/* ---------- Layout ----------
+   Rows are leaves in depth-first order. A node fills columns
+   height(node) .. height(parent) - 1 and one row per leaf below it. */
+
+function layout(root) {
+  const heights = new Map();
+  const measure = node => {
+    const h = node.children ? 1 + Math.max(...node.children.map(measure)) : 0;
+    heights.set(node, h);
+    return h;
+  };
+  const height = measure(root);
+
+  const rows = [];
+  const place = (node, endCol) => {
+    const col = heights.get(node), row = rows.length;
+    if (node.children) node.children.forEach(child => place(child, col));
+    else rows.push([]);
+    // Added after its children, so each row's cells are already in column order.
+    rows[row].push({ node, row, col, rowspan: rows.length - row, colspan: endCol - col });
+  };
+  place(root, height + 1);
+  return { rows, height };
+}
+
+/* ---------- Rendering ---------- */
+
+const $ = id => document.getElementById(id);
+
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// Keep "5 min" and "2 qt" on one line.
+const glue = text => text.replace(/([\d¼½¾⅓⅔⅛]) (?=\p{L})/gu, "$1\u00a0");
+
+function buildTable({ rows, height }) {
+  const table = el("table", "recipe");
+  table.style.setProperty("--actions", height);
+  const cols = el("colgroup");
+  for (let i = 0; i <= height; i++) cols.append(el("col"));
+  const body = el("tbody");
+  for (const cells of rows) {
+    const tr = el("tr");
+    for (const { node, rowspan, colspan } of cells) {
+      const td = el("td", node.children ? "action" : "leaf");
+      td.rowSpan = rowspan;
+      td.colSpan = colspan;
+      if (node.children) td.textContent = glue(node.action);
+      else {
+        if (node.qty) td.append(el("span", "qty", node.qty), " ");
+        td.append(glue(node.ingredient));
+      }
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  table.append(cols, body);
+  return table;
+}
+
+function fitPaper() {
+  const paper = $("paper"), maxHeight = 9.9 * 96;
+  const fits = () => paper.offsetHeight <= maxHeight &&
+    [...paper.querySelectorAll("td")].every(td => td.scrollWidth <= td.clientWidth + 1);
+  paper.classList.remove("tight");
+  let pt = 11;
+  do paper.style.fontSize = pt + "pt"; while (!fits() && (pt -= .5) >= 6);
+  if (pt < 6) {
+    // Very deep or long recipe: allow breaks inside words, then shrink for height alone.
+    paper.classList.add("tight");
+    pt = 8;
+    do paper.style.fontSize = pt + "pt"; while (paper.offsetHeight > maxHeight && (pt -= .5) >= 3);
+  }
+}
+
+function render(recipe) {
+  const plan = layout(recipe.root);
+  $("title").textContent = recipe.title;
+  $("hint").classList.toggle("deep", plan.height > 4);
+  $("scroller").replaceChildren(buildTable(plan));
+
+  const notes = recipe.notes || [];
+  $("notes").replaceChildren(...notes.map(n => el("li", "", n)));
+  $("notes-block").hidden = notes.length === 0;
+
+  const paperTable = buildTable(plan);
+  paperTable.prepend(el("caption", "", recipe.title));
+  $("paper").replaceChildren(paperTable);
+  fitPaper();
+}
+
+function update() {
+  let recipe, errors;
+  try {
+    recipe = JSON.parse($("json").value);
+    errors = validate(recipe);
+  } catch (e) {
+    errors = [`Not valid JSON: ${e.message}`];
+  }
+  const bad = errors.length > 0;
+  $("errors").replaceChildren(...errors.map(m => el("li", "", m)));
+  $("errors").hidden = !bad;
+  $("json").setAttribute("aria-invalid", bad);
+  $("output").classList.toggle("stale", bad); // keep the last good table, dimmed
+  $("print").disabled = bad;
+  if (!bad) render(recipe);
+}
+
+function load(recipe) {
+  $("json").value = JSON.stringify(recipe, null, 2);
+  $("scroller").scrollLeft = 0;
+  update();
+}
+
+EXAMPLES.forEach((r, i) => $("examples").append(new Option(r.title, i)));
+$("examples").addEventListener("change", e => load(EXAMPLES[e.target.value]));
+$("json").addEventListener("input", update);
+$("print").addEventListener("click", () => window.print());
+load(EXAMPLES[0]);
+</script>
+</body>
+</html>
