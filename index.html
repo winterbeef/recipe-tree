@@ -49,6 +49,33 @@ h2 { font-size: 1rem; margin: 24px 0 6px; }
 #scroller .leaf { background: var(--leaf); }
 #output.stale { opacity: .45; }
 
+.scan { margin-bottom: 12px; }
+.scan .bar button { flex: 1 1 0; max-width: 14rem; }
+.primary { background: var(--accent); border-color: var(--accent); color: var(--paper); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+#pages { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 12px 0; padding: 0; }
+#pages button { padding: 0; overflow: hidden; position: relative; }
+#pages img { display: block; height: 110px; width: auto; }
+#pages span {
+  position: absolute; inset: auto 0 0; padding: 2px 6px; font-size: .8rem;
+  color: #fff; background: rgb(0 0 0 / .7);
+}
+#busy { display: flex; align-items: center; gap: 12px; margin: 12px 0; }
+.spinner {
+  width: 24px; height: 24px; border-radius: 50%;
+  border: 3px solid var(--line); border-top-color: var(--accent); animation: spin 1s linear infinite;
+}
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
+.error { margin: 12px 0; padding: 10px 12px; border-radius: 6px; color: var(--bad); background: var(--bad-bg); overflow-wrap: anywhere; }
+#settings { margin-top: 24px; }
+#settings summary { min-height: 44px; padding: 10px 0; font-weight: 600; cursor: pointer; }
+#settings label { display: block; max-width: 32rem; margin-bottom: 12px; }
+#settings input {
+  display: block; width: 100%; min-height: 44px; margin-top: 4px; padding: 0 12px; font: inherit;
+  color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: 6px;
+}
+
 #hint { display: none; color: var(--muted); font-size: .9rem; margin: 0 0 10px; }
 @media (orientation: portrait) and (max-width: 700px) { #hint.deep { display: block; } }
 
@@ -86,8 +113,26 @@ textarea[aria-invalid="true"] { border-color: var(--bad); }
 </head>
 <body>
 <main>
+  <section class="scan" aria-label="Scan a recipe">
+    <div class="bar">
+      <button id="take" type="button">Take photo</button>
+      <button id="choose" type="button">Choose photos</button>
+    </div>
+    <!-- Two inputs: "capture" opens the camera directly on Android, which hides the photo
+         library, and gives one photo at a time on iOS. -->
+    <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+    <input id="library" type="file" accept="image/*" multiple hidden>
+    <ul id="pages" hidden></ul>
+    <button id="convert" class="primary" type="button" hidden></button>
+    <div id="busy" role="status" hidden>
+      <span class="spinner"></span><span>Reading the recipe…</span>
+      <button id="cancel" type="button">Cancel</button>
+    </div>
+    <p id="scan-error" class="error" role="alert" hidden></p>
+  </section>
+
   <div class="bar">
-    <select id="examples" aria-label="Load an example"></select>
+    <select id="examples" aria-label="Load an example"><option value="" disabled hidden>Load an example</option></select>
     <button id="print" type="button">Print</button>
   </div>
 
@@ -101,6 +146,16 @@ textarea[aria-invalid="true"] { border-color: var(--bad); }
   <h2><label for="json">Recipe JSON</label></h2>
   <ul id="errors" role="alert" hidden></ul>
   <textarea id="json" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off"></textarea>
+
+  <details id="settings">
+    <summary>Settings</summary>
+    <label>Worker address
+      <input id="worker-url" type="url" placeholder="https://recipe-tree.example.workers.dev" autocapitalize="off" autocorrect="off" spellcheck="false">
+    </label>
+    <label>App token
+      <input id="app-token" type="password" autocomplete="off">
+    </label>
+  </details>
 </main>
 <div id="paper" aria-hidden="true"></div>
 
@@ -342,10 +397,120 @@ function load(recipe) {
   update();
 }
 
+/* ---------- Scanning ---------- */
+
+const MAX_PAGES = 4, MAX_EDGE = 1568;
+let pages = []; // JPEG data URLs, in page order
+let scan = null; // AbortController while a scan is running
+
+for (const [id, key] of [["worker-url", "workerUrl"], ["app-token", "appToken"]]) {
+  $(id).value = localStorage.getItem(key) || "";
+  $(id).addEventListener("input", e => localStorage.setItem(key, e.target.value.trim()));
+}
+
+async function downscale(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, MAX_EDGE / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = el("canvas");
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", .85);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function showScanError(message) {
+  $("scan-error").textContent = message;
+  $("scan-error").hidden = !message;
+}
+
+function showPages() {
+  $("pages").replaceChildren(...pages.map((src, i) => {
+    const button = el("button");
+    button.type = "button";
+    button.disabled = scan !== null;
+    button.setAttribute("aria-label", `Remove page ${i + 1}`);
+    const img = el("img");
+    img.src = src;
+    img.alt = "";
+    button.append(img, el("span", "", `${i + 1} ✕`));
+    button.addEventListener("click", () => { pages.splice(i, 1); showPages(); });
+    const li = el("li");
+    li.append(button);
+    return li;
+  }));
+  $("pages").hidden = pages.length === 0;
+  $("convert").hidden = pages.length === 0 || scan !== null;
+  $("convert").textContent = pages.length === 1 ? "Convert 1 page" : `Convert ${pages.length} pages`;
+  $("busy").hidden = scan === null;
+  $("take").disabled = $("choose").disabled = scan !== null || pages.length >= MAX_PAGES;
+}
+
+async function addPages(e) {
+  const files = [...e.target.files];
+  e.target.value = ""; // so the same photo can be picked again
+  showScanError("");
+  for (const file of files) {
+    if (pages.length >= MAX_PAGES) { showScanError(`Only the first ${MAX_PAGES} pages were kept.`); break; }
+    try { pages.push(await downscale(file)); }
+    catch { showScanError(`Your browser can't open ${file.name}. Try a JPEG or PNG.`); }
+  }
+  showPages();
+}
+
+async function convert() {
+  const url = $("worker-url").value.trim(), token = $("app-token").value.trim();
+  if (!url || !token) {
+    $("settings").open = true;
+    $(url ? "app-token" : "worker-url").focus();
+    showScanError("Add your Worker address and app token in Settings first.");
+    return;
+  }
+  showScanError("");
+  scan = new AbortController();
+  showPages();
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-App-Token": token },
+      body: JSON.stringify({ images: pages.map(p => p.slice(p.indexOf(",") + 1)) }),
+      signal: scan.signal
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || `The Worker returned an error (${response.status}).`);
+    pages = [];
+    $("examples").value = "";
+    load(result);
+  } catch (e) {
+    if (e.name === "TypeError") {
+      showScanError(`Can't reach the Worker. Check the address in Settings, and that its ALLOWED_ORIGIN is ${location.origin}.`);
+    } else if (e.name !== "AbortError") showScanError(e.message);
+  } finally {
+    scan = null;
+    showPages();
+  }
+}
+
+$("take").addEventListener("click", () => $("camera").click());
+$("choose").addEventListener("click", () => $("library").click());
+$("camera").addEventListener("change", addPages);
+$("library").addEventListener("change", addPages);
+$("convert").addEventListener("click", convert);
+$("cancel").addEventListener("click", () => scan.abort());
+
 EXAMPLES.forEach((r, i) => $("examples").append(new Option(r.title, i)));
 $("examples").addEventListener("change", e => load(EXAMPLES[e.target.value]));
 $("json").addEventListener("input", update);
 $("print").addEventListener("click", () => window.print());
+$("examples").value = 0;
 load(EXAMPLES[0]);
 </script>
 </body>
