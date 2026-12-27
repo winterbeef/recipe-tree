@@ -149,9 +149,6 @@ textarea[aria-invalid="true"] { border-color: var(--bad); }
 
   <details id="settings">
     <summary>Settings</summary>
-    <label>Worker address
-      <input id="worker-url" type="url" placeholder="https://recipe-tree.example.workers.dev" autocapitalize="off" autocorrect="off" spellcheck="false">
-    </label>
     <label>App token
       <input id="app-token" type="password" autocomplete="off">
     </label>
@@ -403,10 +400,8 @@ const MAX_PAGES = 4, MAX_EDGE = 1568;
 let pages = []; // JPEG data URLs, in page order
 let scan = null; // AbortController while a scan is running
 
-for (const [id, key] of [["worker-url", "workerUrl"], ["app-token", "appToken"]]) {
-  $(id).value = localStorage.getItem(key) || "";
-  $(id).addEventListener("input", e => localStorage.setItem(key, e.target.value.trim()));
-}
+$("app-token").value = localStorage.getItem("appToken") || "";
+$("app-token").addEventListener("input", e => localStorage.setItem("appToken", e.target.value.trim()));
 
 async function downscale(file) {
   const url = URL.createObjectURL(file);
@@ -467,31 +462,34 @@ async function addPages(e) {
 }
 
 async function convert() {
-  const url = $("worker-url").value.trim(), token = $("app-token").value.trim();
-  if (!url || !token) {
+  const token = $("app-token").value.trim();
+  if (!token) {
     $("settings").open = true;
-    $(url ? "app-token" : "worker-url").focus();
-    showScanError("Add your Worker address and app token in Settings first.");
+    $("app-token").focus();
+    showScanError("Add your app token in Settings first.");
     return;
   }
   showScanError("");
   scan = new AbortController();
   showPages();
   try {
-    const response = await fetch(url, {
+    const response = await fetch("scan.php", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-App-Token": token },
       body: JSON.stringify({ images: pages.map(p => p.slice(p.indexOf(",") + 1)) }),
       signal: scan.signal
     });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.error || `The Worker returned an error (${response.status}).`);
+    const result = await response.json().catch(e => {
+      if (e.name === "AbortError") throw e;
+      return {};
+    });
+    if (!response.ok || !result.root) throw new Error(result.error || `The server didn't return a recipe (status ${response.status}).`);
     pages = [];
     $("examples").value = "";
     load(result);
   } catch (e) {
     if (e.name === "TypeError") {
-      showScanError(`Can't reach the Worker. Check the address in Settings, and that its ALLOWED_ORIGIN is ${location.origin}.`);
+      showScanError("Can't reach the server. Check your connection and try again.");
     } else if (e.name !== "AbortError") showScanError(e.message);
   } finally {
     scan = null;
